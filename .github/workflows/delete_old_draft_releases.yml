@@ -1,0 +1,25 @@
+name: delete_old_draft_releases
+on:
+  workflow_dispatch:
+        inputs:
+           time:
+             description: "Set A Certain Amount Of Time You Want To Keep. (S=Seconds,M=Minutes,H=Hours,D=Days,W=Weeks,Mo=Months,Y=Years)"
+             default: ""
+             required: false
+             type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: delete_old_draft_releases
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Delete Old Draft Releases
+        uses: hugo19941994/delete-draft-releases@v3.0.0
+        with:
+          threshold: ${{ inputs.time }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

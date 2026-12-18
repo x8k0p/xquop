@@ -1,0 +1,227 @@
+name: build_youmod
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "URL To The Decrypted IPA File"
+        default: ""
+        required: true
+        type: string
+
+      display_name:
+        description: "App Name (Optional)"
+        default: "YouTube"
+        required: true
+        type: string
+
+      bundle_id:
+        description: "Bundle ID (Optional)"
+        default: "com.google.ios.youtube"
+        required: true
+        type: string
+
+      branch:
+        description: "Select Branch To Build"
+        required: true
+        default: "main"
+        type: choice
+        options:
+          - "main"
+          - pre-release
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build_youmod
+    runs-on: xcode-27
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    env:
+      HOMEBREW_NO_ENV_HINTS: 1
+      SDK_VERSION: '26.5'
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Hide Sensitive Inputs
+        uses: levibostian/action-hide-sensitive-inputs@v1
+        with:
+          exclude_inputs: bundle_id,display_name,opensafari
+
+      - name: Download And Validate IPA
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
+        run: |
+          download() {
+            rm -f "$2"
+            if wget --quiet --no-verbose --tries=3 --waitretry=2 -O "$2" "$1"; then
+              return 0
+            fi
+            echo "::warning::wget failed for $2, retrying with curl"
+            rm -f "$2"
+            curl --fail --location --silent --show-error --retry 3 --retry-delay 2 -o "$2" "$1"
+          }
+          download "$IPA_URL" youtube.ipa
+          file_type=$(file --mime-type -b youtube.ipa)
+          if [[ "$file_type" != "application/x-ios-app" && "$file_type" != "application/zip" ]]; then
+            echo "::error::Validation failed: The downloaded file is not a valid IPA. Detected type: $file_type."
+            exit 1
+          fi
+
+      - name: Get YouTube Version
+        run: |
+          plist_dir="$RUNNER_TEMP/ytplist"
+          mkdir -p "$plist_dir"
+          unzip -q -j -o youtube.ipa "Payload/YouTube.app/Info.plist" -d "$plist_dir"
+          mkdir -p ytextracted
+          unzip -q -o youtube.ipa "Payload/YouTube.app/YouTube" -d ytextracted
+          yt_version="$(plutil -extract CFBundleVersion raw -o - "$plist_dir/Info.plist" | tr -d '\r\n' | tr -c 'A-Za-z0-9._+~-' '_')"
+          rm -rf "$plist_dir"
+          if [ -z "$yt_version" ]; then
+            echo "::error::Could not read CFBundleVersion from the IPA's Info.plist"
+            exit 1
+          fi
+          echo "YT_VERSION=$yt_version" >> "$GITHUB_ENV"
+
+      - name: Get Commit Hashes
+        id: commit_hashes
+        uses: ./.github/actions/get-commit-hashes
+
+      - name: Install Dependencies
+        run: |
+          brew uninstall --ignore-dependencies bicep || true
+          brew untap aws/tap azure/bicep || true
+          brew install --quiet make ldid
+
+      - name: Set PATH Environment Variables
+        run: |
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Cache Theos
+        uses: ./.github/actions/cache-theos
+        with:
+          sdk_version: ${{ env.SDK_VERSION }}
+
+      - name: Install Cyan And TBD
+        run: |
+          pipx install --force https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+          download() {
+            rm -f "$2"
+            if wget --quiet --no-verbose --tries=3 --waitretry=2 -O "$2" "$1"; then
+              return 0
+            fi
+            echo "::warning::wget failed for $2, retrying with curl"
+            rm -f "$2"
+            curl --fail --location --silent --show-error --retry 3 --retry-delay 2 -o "$2" "$1"
+          }
+          download "https://github.com/inoahdev/tbd/releases/download/2.2/tbd-mac" /usr/local/bin/tbd
+          chmod +x /usr/local/bin/tbd
+
+      - name: Clone Open In YouTube (Safari Extension)
+        run: |
+          git clone --quiet -n --depth=1 --filter=tree:0 https://github.com/BillyCurtis/OpenYouTubeSafariExtension.git
+          cd OpenYouTubeSafariExtension
+          git sparse-checkout set --no-cone OpenYouTubeSafariExtension.appex
+          git checkout
+          mv *.appex ${{ github.workspace }}
+
+      - name: Clone YouTubeHeader
+        run: |
+          rm -rf "$THEOS/include/YouTubeHeader"
+          git clone --quiet --depth=1 https://github.com/PoomSmart/YouTubeHeader.git "$THEOS/include/YouTubeHeader"
+            rm -rf "$THEOS/include/YTHeaders"
+            cp -r "$THEOS/include/YouTubeHeader" "$THEOS/include/YTHeaders"
+
+      - name: Clone PSHeader
+        run: |
+          rm -rf $THEOS/include/PSHeader
+          git clone --quiet --depth=1 https://github.com/PoomSmart/PSHeader.git $THEOS/include/PSHeader
+
+      - name: Cache Tweaks
+        id: cache_tweaks
+        uses: ./.github/actions/cache-tweaks
+        with:
+          sdk_version: ${{ env.SDK_VERSION }}
+          ygs_commit: ${{ steps.commit_hashes.outputs.ygs }}
+
+      - name: Clone And Build YouMod
+        run: |
+          git clone --quiet --depth=1 --branch "${{ inputs.branch }}" https://github.com/tonwalter888/youmod.git
+          cd youmod
+          find Files -type f \( -name "*.h" -o -name "*.x" -o -name "*.m" \) -exec perl -pi -e 's/#import <roothide\.h>/#import <rootless.h>\n#define jbroot(path) ROOT_PATH_NS(path)/g' {} +
+          if [ -f control ]; then ctl=control; else ctl=DEBIAN/control; fi
+          make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+          mv packages/*.deb ${{ github.workspace }}/youmod.deb
+
+      - name: Clone And Build YouGroupSettings
+        if: steps.cache_tweaks.outputs.cache_ygs_hit != 'true'
+        run: |
+          git clone --quiet --depth=1 https://github.com/PoomSmart/YouGroupSettings.git
+          cd YouGroupSettings && make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+          mv packages/*.deb ${{ github.workspace }}/ygs.deb
+
+      - name: Inject Tweaks Into IPA
+        env:
+          DISPLAY_NAME: ${{ inputs.display_name }}
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+        run: |
+          tweaks=()
+          if [ -e "OpenYouTubeSafariExtension.appex" ]; then
+            tweaks+=("OpenYouTubeSafariExtension.appex")
+          fi
+          for f in *.deb; do
+            if [ -f "$f" ]; then
+              tweaks+=("$f")
+            fi
+          done
+          ipa_name="YMD_${YT_VERSION}.ipa"
+          cyan -i youtube.ipa -o "$ipa_name" -uwesf "${tweaks[@]}" -n "$DISPLAY_NAME" -b "$BUNDLE_ID"
+          echo "IPA_NAME=$ipa_name" >> "$GITHUB_ENV"
+
+      - name: Check Mach-O Header Room
+        run: |
+          curl -fsSL -o machohdr.py \
+            https://raw.githubusercontent.com/Tonwalter888/YouMod/main/tools/machohdr.py
+          chmod +x machohdr.py
+          mkdir -p "$THEOS/toolchain/linux/iphone/bin"
+          ln -sf "$(xcrun -f clang)" "$THEOS/toolchain/linux/iphone/bin/clang"
+          python3 machohdr.py check \
+            ytextracted/Payload/YouTube.app/YouTube \
+            "$IPA_NAME" \
+            "$IPA_NAME"
+
+      - name: Create A Draft Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          i=1
+          while gh release view "ymd-ipa${i}" --repo "$GITHUB_REPOSITORY" &>/dev/null; do
+            i=$(( i + 1 ))
+          done
+          gh release create "ymd-ipa${i}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "${IPA_NAME%.ipa}" \
+            --draft \
+            "$IPA_NAME"
+
+      - name: Job Summary
+        run: |
+          {
+            echo '### 🛠️ Build IPA With Custom Tweak Complete!'
+            echo
+            echo '### 🚀 Draft Release'
+            echo
+            echo "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases"
+            echo
+            echo '### 🧹 Cleanup'
+            echo
+            echo "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/workflows/delete-old-workflows-run.yml"
+            echo "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/workflows/delete-old-draft-releases.yml"
+          } >> "$GITHUB_STEP_SUMMARY"
