@@ -1,0 +1,107 @@
+name: _build_tweaks
+
+on:
+  workflow_call:
+    inputs:
+      youpro:
+        type: boolean
+        required: false
+        default: false
+jobs:
+  build-tweaks:
+    name: _build_tweaks
+    runs-on: xcode-27
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      HOMEBREW_NO_ENV_HINTS: 1
+      SDK_VERSION: '26.5'
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Install Dependencies
+        run: |
+          brew uninstall --ignore-dependencies bicep || true
+          brew untap aws/tap azure/bicep || true
+          brew install --quiet make ldid dpkg
+
+      - name: Set PATH Environment Variables
+        run: |
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Get Commit Hashes
+        id: commit_hashes
+        uses: ./.github/actions/get-commit-hashes
+
+      - name: Cache Theos
+        uses: ./.github/actions/cache-theos
+        with:
+          sdk_version: ${{ env.SDK_VERSION }}
+
+      - name: Install TBD
+        run: |
+          download() {
+            rm -f "$2"
+            if wget --quiet --no-verbose --tries=3 --waitretry=2 -O "$2" "$1"; then
+              return 0
+            fi
+            echo "::warning::wget failed for $2, retrying with curl"
+            rm -f "$2"
+            curl --fail --location --silent --show-error --retry 3 --retry-delay 2 -o "$2" "$1"
+          }
+          download "https://github.com/inoahdev/tbd/releases/download/2.2/tbd-mac" /usr/local/bin/tbd
+          chmod +x /usr/local/bin/tbd
+
+      - name: Clone Open In YouTube (Safari Extension)
+        run: |
+          git clone --quiet -n --depth=1 --filter=tree:0 https://github.com/BillyCurtis/OpenYouTubeSafariExtension.git
+          cd OpenYouTubeSafariExtension
+          git sparse-checkout set --no-cone OpenYouTubeSafariExtension.appex
+          git checkout
+          mv *.appex ${{ github.workspace }}
+
+      - name: Clone YouTubeHeader
+        run: |
+          rm -rf "$THEOS/include/YouTubeHeader"
+          git clone --quiet --depth=1 https://github.com/PoomSmart/YouTubeHeader.git "$THEOS/include/YouTubeHeader"
+            rm -rf "$THEOS/include/YTHeaders"
+            cp -r "$THEOS/include/YouTubeHeader" "$THEOS/include/YTHeaders"
+
+      - name: Clone PSHeader
+        run: |
+          rm -rf $THEOS/include/PSHeader
+          git clone --quiet --depth=1 https://github.com/PoomSmart/PSHeader.git $THEOS/include/PSHeader
+
+      - name: Cache Tweaks
+        id: cache_tweaks
+        uses: ./.github/actions/cache-tweaks
+        with:
+          sdk_version: ${{ env.SDK_VERSION }}
+          ygs_commit: ${{ steps.commit_hashes.outputs.ygs }}
+
+      - name: Clone And Build YouPro
+        if: inputs.youpro == true
+        run: |
+          git clone --quiet --depth=1 https://github.com/mrdrvt99/YouPro.git
+          cd YouPro
+          chmod -R 755 .
+          dpkg-deb --root-owner-group -Zgzip --build . ../YouPro.deb
+
+      - name: Clone And Build YouGroupSettings
+        if: steps.cache_tweaks.outputs.cache_ygs_hit != 'true'
+        run: |
+          git clone --quiet --depth=1 https://github.com/PoomSmart/YouGroupSettings.git
+          cd YouGroupSettings && make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+          mv packages/*.deb ${{ github.workspace }}/ygs.deb
+
+      - name: Upload Built Debs As Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: built-debs
+          path: |
+            *.deb
+            *.appex
+          if-no-files-found: ignore
+          retention-days: 1
